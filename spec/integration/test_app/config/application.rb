@@ -4,6 +4,15 @@ Bundler.require(*Rage.groups)
 
 require "rage/all"
 
+if (impl = ENV["RAGE_FIBER_SCHEDULER_IMPL"])
+  scheduler_impl_path = File.expand_path("../../../../lib/rage/fiber_scheduler_#{impl}.rb", __dir__)
+  unless File.file?(scheduler_impl_path)
+    raise "Unknown scheduler implementation: #{impl.inspect} (expected file #{scheduler_impl_path})"
+  end
+
+  load scheduler_impl_path
+end
+
 class TestMiddleware
   def initialize(app)
     @app = app

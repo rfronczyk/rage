@@ -4,15 +4,25 @@ require "resolv"
 
 class Rage::FiberScheduler
   MAX_READ = 65536
+  TIMEOUT_MONITOR_INTERVAL_MS = 50
 
   def initialize
     @root_fiber = Fiber.current
     @dns_cache = {}
+    @pending_timeouts = {}
+    @timeout_i = 0
+
+    # Keep a single timer worker instead of allocating one closure per timeout call.
+    ::Iodine.run_every(TIMEOUT_MONITOR_INTERVAL_MS) { monitor_timeouts }
   end
 
   def io_wait(io, events, timeout = nil)
     f = Fiber.current
-    ::Iodine::Scheduler.attach(io.fileno, events, timeout&.ceil) { |err| f.resume(err) }
+    ::Iodine::Scheduler.attach(io.fileno, events, timeout&.ceil) do |err|
+      f.resume(err) if f.alive?
+    rescue FiberError
+      # The waiting fiber could terminate before IO callback fires.
+    end
 
     err = Fiber.defer(io.fileno)
     if err == false || (err && err < 0)
@@ -66,19 +76,20 @@ class Rage::FiberScheduler
     Fiber.pause if duration.nil? || duration < 1
   end
 
-  # TODO: GC works a little strange with this closure;
-  #
-  # def timeout_after(duration, exception_class = Timeout::Error, *exception_arguments, &block)
-  #   fiber, block_status = Fiber.current, :running
-  #   ::Iodine.run_after((duration * 1000).to_i) do
-  #     fiber.raise(exception_class, exception_arguments) if block_status == :running
-  #   end
+  def timeout_after(duration, exception_class = Timeout::Error, *exception_arguments, &block)
+    return block.call unless duration && duration > 0
 
-  #   result = block.call
-  #   block_status = :finished
+    token = reserve_timeout(
+      Fiber.current,
+      duration,
+      exception_class,
+      exception_arguments
+    )
 
-  #   result
-  # end
+    block.call
+  ensure
+    @pending_timeouts.delete(token) if token
+  end
 
   def address_resolve(hostname)
     @dns_cache[hostname] ||= begin
@@ -97,7 +108,11 @@ class Rage::FiberScheduler
       unless fulfilled
         fulfilled = true
         ::Iodine.defer { ::Iodine.unsubscribe(channel) }
-        f.resume
+        begin
+          f.resume if f.alive?
+        rescue FiberError
+          # The blocked fiber could terminate before this callback fires.
+        end
       end
     end
 
@@ -145,5 +160,35 @@ class Rage::FiberScheduler
 
   def close
     ::Iodine::Scheduler.close
+  end
+
+  private
+
+  def reserve_timeout(fiber, duration, exception_class, exception_arguments)
+    @timeout_i += 1
+    token = @timeout_i
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + duration
+    @pending_timeouts[token] = [fiber, deadline, exception_class, exception_arguments]
+    token
+  end
+
+  def monitor_timeouts
+    return if @pending_timeouts.empty?
+
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    expired = nil
+
+    @pending_timeouts.each do |token, (fiber, deadline, exception_class, exception_arguments)|
+      next if deadline > now
+
+      @pending_timeouts.delete(token)
+      (expired ||= []) << [fiber, exception_class, exception_arguments] if fiber.alive?
+    end
+
+    expired&.each do |fiber, exception_class, exception_arguments|
+      fiber.raise(exception_class, *exception_arguments)
+    rescue FiberError
+      # The fiber can terminate between alive? check and raise.
+    end
   end
 end

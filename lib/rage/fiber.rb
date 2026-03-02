@@ -133,7 +133,11 @@ class Fiber
   # pause a fiber and resume in the next iteration of the event loop
   def self.pause
     f = Fiber.current
-    Iodine.defer { f.resume }
+    Iodine.defer do
+      f.resume if f.alive?
+    rescue FiberError
+      # The fiber could terminate between alive? check and resume call.
+    end
     Fiber.yield
   end
 
@@ -181,10 +185,20 @@ class Fiber
       # wait on async fibers; resume right away if one of the fibers errors out
       Iodine.subscribe(await_channel) do |_, err|
         if err == AWAIT_ERROR_MESSAGE
-          f.resume
+          begin
+            f.resume if f.alive?
+          rescue FiberError
+            # The awaiting fiber could terminate while the callback is queued.
+          end
         else
           num_wait_for -= 1
-          f.resume if num_wait_for == 0
+          if num_wait_for == 0
+            begin
+              f.resume if f.alive?
+            rescue FiberError
+              # The awaiting fiber could terminate while the callback is queued.
+            end
+          end
         end
       end
 
